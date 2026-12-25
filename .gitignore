@@ -1,0 +1,4 @@
+pasarguard/data/panel/db.sqlite3
+pasarguard/data/panel/db.sqlite3-*
+pasarguard/data/node/
+*.bak

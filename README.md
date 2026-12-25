@@ -2,6 +2,11 @@
 
 一键部署 Nginx Stream（SNI 分流）+ Xray-core VLESS + Reality + Vision，并渲染 Clash 配置（单文件脚本，内置模板）。
 
+本仓库提供两套部署脚本，按需选择：
+
+- `install-xray.sh`：Nginx Stream SNI 分流 + 独立 Xray-core（无面板，本文档以下内容）
+- `pasarguard/install.sh`：Nginx Stream SNI 分流 + PasarGuard 管理面板（Docker Compose + SQLite，Xray 由 node 容器运行），说明见 [`pasarguard/README.md`](pasarguard/README.md)
+
 ## 功能
 
 - 公网 `443` 仅由 Nginx stream（`ssl_preread`）监听，按 TLS SNI 分流：
@@ -17,10 +22,16 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `install.sh` | 一键部署脚本（内置 Clash 配置模板） |
+| `install-xray.sh` | 独立 Xray 一键部署脚本（内置 Clash 配置模板） |
+| `pasarguard/install.sh` | PasarGuard 面板 + node 一键部署脚本（Docker Compose，镜像版本固定） |
+| `pasarguard/setup-panel.sh` | 用指定的用户名密码创建面板所有者，并自动登记 node、Host、分组 |
+| `pasarguard/owner-key.sh` | 生成一次性临时密钥，用于在面板登录页手动创建所有者 |
+| `pasarguard/docker-compose.yml` | PasarGuard 面板与 node 的 Docker Compose 配置（脚本会按环境变量重写） |
+| `pasarguard/data/xray_config.json` | VLESS Reality 入站配置模板（占位符由脚本自动填充，部署时写入面板数据库） |
+| `pasarguard/README.md` | PasarGuard 部署说明 |
 | `README.md` | 说明文档 |
 
-Clash 配置模板已内嵌在 `install.sh` 中，无需单独文件。
+Clash 配置模板已内嵌在 `install-xray.sh` 中，无需单独文件。
 
 ## 环境要求
 
@@ -35,11 +46,11 @@ Clash 配置模板已内嵌在 `install.sh` 中，无需单独文件。
 只需上传单个脚本：
 
 ```bash
-scp install.sh root@<SERVER_IP>:/root/
+scp install-xray.sh root@<SERVER_IP>:/root/
 
-bash /root/install.sh              # 安装 / 幂等重跑
-bash /root/install.sh --rollback   # 回滚
-bash /root/install.sh --help       # 帮助
+bash /root/install-xray.sh              # 安装 / 幂等重跑
+bash /root/install-xray.sh --rollback   # 回滚
+bash /root/install-xray.sh --help       # 帮助
 ```
 
 ### 环境变量
@@ -56,14 +67,14 @@ bash /root/install.sh --help       # 帮助
 示例：
 
 ```bash
-CLASH_MIXED_PORT=1080 bash /root/install.sh
-REALITY_SNI=www.apple.com bash /root/install.sh
-CLASH_TEMPLATE=/root/custom-template bash /root/install.sh
+CLASH_MIXED_PORT=1080 bash /root/install-xray.sh
+REALITY_SNI=www.apple.com bash /root/install-xray.sh
+CLASH_TEMPLATE=/root/custom-template bash /root/install-xray.sh
 ```
 
 ## 内置模板与占位符
 
-Clash 配置模板已内嵌在 `install.sh` 中，端口、地址与凭据均使用占位符，由脚本渲染时替换：
+Clash 配置模板已内嵌在 `install-xray.sh` 中，端口、地址与凭据均使用占位符，由脚本渲染时替换：
 
 | 占位符 | 替换值 |
 | --- | --- |
@@ -289,7 +300,7 @@ cat /root/clash-reality.yaml
   ```
   重跑脚本会自动迁移。
 - **日志**：`journalctl -u xray -n 50 --no-pager`；Nginx 日志路径见 Nginx 配置（通常为 `/var/log/nginx/error.log` 或面板日志目录）。
-- **回滚**：`bash /root/install.sh --rollback`；备份保留在 `/root/xray-reality/backup/`，可重复安装/回滚。
+- **回滚**：`bash /root/install-xray.sh --rollback`；备份保留在 `/root/xray-reality/backup/`，可重复安装/回滚。
 
 ## 安全说明
 
