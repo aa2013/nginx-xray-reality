@@ -9,9 +9,11 @@ Nginx Stream SNI 分流 + PasarGuard（面板 + node，SQLite，版本固定）�
 | 面板 | `pasarguard/panel:v5.6.0` | `127.0.0.1:8888` | 管理界面与订阅接口，不运行 Xray |
 | node | `pasarguard/node:v0.5.7` | `127.0.0.1:62050` | 运行 Xray（镜像内置 v26.10.31），配置由面板下发 |
 | Xray | node 镜像内置 | `127.0.0.1:1443` | VLESS + Reality + Vision，仅回环 |
-| Nginx stream | 宿主机 | `0.0.0.0:443` | 按 SNI 分流：伪装域名 → 1443，其余 → `127.0.0.1:8443` |
+| Nginx stream | 宿主机 | `0.0.0.0:443`、`127.0.0.1:8444` | 按 SNI 分流：伪装域名 → 中继 `127.0.0.1:8444`（去除 PROXY 头）→ 1443；其余 → `127.0.0.1:8443` |
 
 - 两个容器均为 `network_mode: host`，所有端口只绑定回环地址，公网仅暴露 Nginx 的 443。
+- stream 启用 PROXY protocol，把访客真实 IP 传给 `127.0.0.1:8443` 上的 HTTPS 站点；Xray 前面有一段只监听回环的 Nginx 中继（`8444`）负责去掉 PROXY 头，Xray 配置无需改动。
+- stream 只接管 TCP 443：站点里带 `quic` 参数的监听（HTTP/3，UDP）保持原样，仍由 Nginx 直接提供服务。
 - node 未授予 `NET_ADMIN`，且 `PG_NODE_WG_HOST_ROUTING=0`，不会修改宿主机的转发与 nftables 规则。
 - 镜像使用固定版本号，不跟随 `latest`。
 
@@ -19,7 +21,7 @@ Nginx Stream SNI 分流 + PasarGuard（面板 + node，SQLite，版本固定）�
 
 - root 权限
 - 已安装 Docker，以及 `docker compose` 或 `docker-compose` 命令（缺失时脚本直接退出）
-- 已安装 Nginx，且带 `--with-stream` 与 `--with-stream_ssl_preread_module`
+- 已安装 Nginx，且带 `--with-stream` 与 `--with-stream_ssl_preread_module`（另建议带 `--with-http_realip_module`，用于让站点日志记录访客真实 IP）
 - `curl`、`openssl`、`python3`、`systemctl`、`ss`、`timeout`
 
 ## 部署
@@ -38,7 +40,7 @@ bash install.sh
 3. 写入 `docker-compose.yml`、`data/panel/xray_config.json` 与 node 自签名证书
 4. 拉取镜像并启动面板与 node
 5. 面板数据库就绪后，把 Xray Core 配置和 Clash 订阅模板写入数据库并重启面板，再校验结果
-6. 配置 Nginx stream，并把既有 `listen 443` 站点迁移到 `127.0.0.1:8443`
+6. 配置 Nginx stream，并把既有 `listen 443` 站点迁移到 `127.0.0.1:8443`（补上 PROXY protocol 与访客真实 IP 设置，并把站点内按端口判断 HTTPS 等依赖端口的写法同步修正；带 `quic` 参数的 HTTP/3 监听是 UDP，保持不变）
 7. 自检 Nginx、容器、面板、node 端口
 
 **安装脚本不会创建任何账号**。此时 Xray 尚未启动，需要先初始化面板。
@@ -106,6 +108,28 @@ ss -lntp | grep -E ':(443|1443)\b'
 
 也可以重新执行 `bash install.sh` 复核，届时自检会包含 Xray 监听和 SNI 探测。
 
+## 之后在面板里新建网站
+
+可以照常新建。纯 HTTP（80）站点不受影响；开启 SSL 的站点，面板会写回 `listen 443`，与 stream 冲突（面板通常显示保存成功，但 Nginx 实际重载失败，新站点的 HTTPS 打不开）。面板保存已有站点的设置时同样会写回。开启 SSL 之后二选一：
+
+1. 重跑 `bash install.sh`（幂等，自动迁移并重启 Nginx）；
+2. 在面板的站点配置文件里手动修改后保存：
+
+   ```nginx
+   listen 127.0.0.1:8443 ssl http2 proxy_protocol;
+   set_real_ip_from 127.0.0.1;
+   real_ip_header proxy_protocol;
+   port_in_redirect off;
+   ```
+
+   并注释掉 `listen [::]:443` 那一行；带 `quic` 的那一行（HTTP/3）不要改；站点开启了“强制 HTTPS”时，把 `if ($server_port != 443)` 改成 `if ($scheme != "https")`。
+
+漏掉 `proxy_protocol` 会导致该站点经 443 访问失败，脚本自检会列出这类监听。证书续签不受影响。
+
+站点的 HTTP/3 不受影响：`listen 443 quic;` 是 UDP 监听，不经过 stream，脚本不会改动它，访客 IP 也无需 PROXY protocol。不要给带 `quic` 的监听加 `proxy_protocol`，Nginx 不允许两者同用（`nginx -t` 报 `"proxy_protocol" parameter is incompatible with "quic"`）。
+
+**HTTPS 打不开、浏览器提示 `ERR_TOO_MANY_REDIRECTS`**：站点里还有按端口 443 判断 HTTPS 的写法。面板“强制 HTTPS”生成的是 `if ($server_port != 443)`，监听迁到 `8443` 后每个 HTTPS 请求都会被再次重定向；重新保存站点设置或重新开关“强制 HTTPS”会把它写回。重跑 `bash install.sh` 即可修正，自检会列出这类站点。
+
 ## 不用脚本，手动初始化
 
 `bash owner-key.sh` 生成一次性临时密钥（5 分钟内有效、仅一次），在面板登录页 Owner access 中输入并选择 Create owner，自行设置用户名和密码。然后在面板中手工完成：
@@ -160,4 +184,7 @@ bash install.sh --rollback
 - Xray Core 配置保存在面板数据库中。PasarGuard v5.6.0 在数据库首次初始化时从 `XRAY_JSON` 导入配置的功能有缺陷，会静默回退成内置的 Shadowsocks 配置（监听 `0.0.0.0:1080`）。脚本在面板首次启动后会把 `data/panel/xray_config.json` 直接写入数据库并重启面板，然后校验结果。之后修改配置请在面板 Cores 页面操作；重跑脚本时 `REALITY_SNI` 必须与首次部署一致，否则脚本会报错退出。
 - v5.6.0 的 Flow 是入站级设置（写在 Core 配置的 `settings.flow`），不是用户级设置，当前为 `xtls-rprx-vision`。
 - Xray 26.9.8 及以上版本的 Reality 服务端要求客户端握手携带 `X25519MLKEM768`，Mihomo 需要在节点的 `reality-opts` 里设置 `support-x25519mlkem768: true`，而 PasarGuard 默认的 Clash 订阅模板不带这一项。安装脚本会新增一个名为 `Mihomo Reality` 的 Clash 订阅模板并设为默认，为所有 Reality 节点补上该项，并把默认的单一 `MATCH,PROXY` 规则替换为上面的分流规则。Xray 内核的客户端不受影响。
-- 面板和订阅接口只在本机回环地址提供，建议通过 SSH 隧道访问。如需公开订阅，在 Nginx 中增加独立 HTTPS 站点，仅反向代理 `/sub/` 到 `127.0.0.1:8888`，其他路径返回 404。
+- 面板和订阅接口只在本机回环地址提供，建议通过 SSH 隧道访问。如需公开订阅，在 Nginx 中增加独立 HTTPS 站点（监听方式同上面「新建网站」），仅反向代理 `/sub/` 到 `127.0.0.1:8888`，其他路径返回 404。
+- 迁移到 `127.0.0.1:8443` 的 HTTPS 站点经 PROXY protocol 取回访客真实 IP：脚本会在站点 `server` 块加入 `set_real_ip_from 127.0.0.1;` 与 `real_ip_header proxy_protocol;`，访问日志与按 IP 的访问限制看到的都是访客真实 IP。Nginx 未编译 `http_realip_module` 时脚本会提示：站点照常工作，但 `$remote_addr` 为 `127.0.0.1`，可在日志格式中改用 `$proxy_protocol_addr`。重跑 `install.sh` 时，之前已迁移的站点会自动补齐这两项设置。
+- 监听端口变成 `8443` 后，站点里依赖端口的写法会失效，脚本在被迁移的 `server` 块内同步修正：按端口 443 判断 HTTPS 的条件改为 `if ($scheme != "https")`，`proxy_set_header X-Forwarded-Port $server_port;` 改为公网端口 `443`，并加入 `port_in_redirect off;`（Nginx 自动生成的跳转不会带上 `8443`）。PHP-FPM 拿到的 `SERVER_PORT` 仍是 `8443`，个别用它拼链接的程序需要在程序侧处理。
+- 站点开启 HTTP/3 时，`listen 443 quic;`（UDP）保持原样并由 Nginx 直接提供服务，不经过 stream；`ss -lnup | grep ':443'` 能看到 nginx 的 UDP 443 监听。

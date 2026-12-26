@@ -4,6 +4,7 @@ set -Eeuo pipefail
 readonly LISTEN_PORT=443
 readonly XRAY_PORT=1443
 readonly FALLBACK_PORT=8443
+readonly RELAY_PORT=8444
 readonly XRAY_LISTEN_ADDR="127.0.0.1"
 readonly DEFAULT_SNI="www.microsoft.com"
 readonly DEFAULT_PANEL_PORT="8888"
@@ -47,13 +48,16 @@ NGINX_BIN=""
 NGINX_CONF=""
 STREAM_DIR=""
 STREAM_CONF=""
+NGINX_REALIP=0
 PRIVATE_KEY=""
 SHORT_ID=""
 NODE_API_KEY=""
 CURRENT_STAGE="初始化"
 TMP_DIRS=()
 MIGRATED_FILES=()
+MIGRATED_INFO=()
 MIGRATED_LISTEN_COUNT=0
+QUIC_LISTEN_COUNT=0
 NGINX_CONF_CHANGED=0
 XRAY_READY=0
 DB_FRESH=0
@@ -112,7 +116,8 @@ usage() {
   - 面板仅监听 ${XRAY_LISTEN_ADDR}:${PANEL_PORT}，node 管理接口仅监听 ${XRAY_LISTEN_ADDR}:${NODE_PORT}
   - Xray VLESS+Reality 监听 ${XRAY_LISTEN_ADDR}:${XRAY_PORT}（仅回环，在面板注册 node 后启动）
   - Nginx stream 监听 :${LISTEN_PORT}：SNI=${REALITY_SNI:-$DEFAULT_SNI} -> Xray；其余 SNI/无 SNI -> 127.0.0.1:${FALLBACK_PORT}
-  - 原 HTTPS 站点 listen 443 迁移为 listen 127.0.0.1:${FALLBACK_PORT}
+  - 原 HTTPS 站点 listen 443 迁移为 listen 127.0.0.1:${FALLBACK_PORT}（经 PROXY protocol 保留访客真实 IP），QUIC(HTTP/3) 监听保持 ${LISTEN_PORT}/udp 直连
+  - 站点内按端口 ${LISTEN_PORT} 判断 HTTPS、X-Forwarded-Port 与自动跳转带端口的写法随监听迁移同步修正
   - Xray 配置: ${XRAY_CONFIG}
   - 备份目录: ${BACKUP_DIR}
 EOF
@@ -310,6 +315,9 @@ detect_nginx() {
 check_nginx_stream() {
   local v
   v="$("$NGINX_BIN" -V 2>&1)"
+  if printf '%s' "$v" | grep -q -- '--with-http_realip_module'; then
+    NGINX_REALIP=1
+  fi
   if printf '%s' "$v" | grep -q -- '--with-stream' && printf '%s' "$v" | grep -q -- '--with-stream_ssl_preread_module'; then
     local nver
     nver="$("$NGINX_BIN" -v 2>&1 | sed 's/^nginx version: //')"
@@ -341,7 +349,7 @@ check_nginx_stream() {
 }
 
 port_lines() {
-  ss -H -lntp 2>/dev/null | awk -v p=":$1" 'length($4) >= length(p) && substr($4, length($4) - length(p) + 1) == p'
+  ss -H -l"${2:-t}"np 2>/dev/null | awk -v p=":$1" 'length($4) >= length(p) && substr($4, length($4) - length(p) + 1) == p'
 }
 
 port_addrs() {
@@ -397,7 +405,7 @@ preflight() {
   if [ "$PANEL_PORT" = "$NODE_PORT" ]; then
     die "PANEL_PORT 与 NODE_PORT 不能相同"
   fi
-  for p in "$LISTEN_PORT" "$XRAY_PORT" "$FALLBACK_PORT"; do
+  for p in "$LISTEN_PORT" "$XRAY_PORT" "$FALLBACK_PORT" "$RELAY_PORT"; do
     if [ "$PANEL_PORT" = "$p" ] || [ "$NODE_PORT" = "$p" ]; then
       die "PANEL_PORT / NODE_PORT 不能与 ${p} 相同"
     fi
@@ -408,16 +416,22 @@ preflight() {
 
   check_port_owner "$LISTEN_PORT" "nginx"
   check_port_owner "$FALLBACK_PORT" "nginx"
+  check_port_owner "$RELAY_PORT" "nginx"
   check_xray_port
   check_service_port "$PANEL_PORT" "$PANEL_SERVICE"
   check_service_port "$NODE_PORT" "$NODE_SERVICE"
-  ok "端口占用检查通过（${LISTEN_PORT}/${FALLBACK_PORT} 仅允许 nginx，${XRAY_PORT} 留给 node 内的 Xray，${PANEL_PORT} 用于面板，${NODE_PORT} 用于 node）"
+  ok "端口占用检查通过（${LISTEN_PORT}/${FALLBACK_PORT}/${RELAY_PORT} 仅允许 nginx，${XRAY_PORT} 留给 node 内的 Xray，${PANEL_PORT} 用于面板，${NODE_PORT} 用于 node）"
 
   local real_sni
   real_sni="$(printf '%s' "${REALITY_SNI:-$DEFAULT_SNI}" | tr -d '[:space:]')"
   [[ "$real_sni" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] && [[ "$real_sni" == *.* ]] \
     || die "REALITY_SNI 格式不合法：${real_sni:-<empty>}"
   ok "Nginx stream 与 Xray 将使用 SNI：${real_sni}"
+  if [ "$NGINX_REALIP" = 1 ]; then
+    ok "Nginx 带 http_realip_module，HTTPS 站点日志可记录访客真实 IP"
+  else
+    warn "Nginx 未编译 http_realip_module：HTTPS 站点的 \$remote_addr 将是 127.0.0.1，可用 \$proxy_protocol_addr 获取访客真实 IP"
+  fi
 }
 
 prepare_credentials() {
@@ -685,7 +699,7 @@ map \$ssl_preread_server_name \$rp_backend {
 }
 
 upstream rp_xray_reality {
-    server 127.0.0.1:${XRAY_PORT};
+    server 127.0.0.1:${RELAY_PORT};
 }
 
 upstream rp_local_https {
@@ -693,16 +707,24 @@ upstream rp_local_https {
 }
 
 server {
+    listen 127.0.0.1:${RELAY_PORT} proxy_protocol;
+    proxy_connect_timeout 5s;
+    proxy_timeout 10m;
+    proxy_pass 127.0.0.1:${XRAY_PORT};
+}
+
+server {
     listen ${LISTEN_PORT};
 ${ipv6_line}
     ssl_preread on;
+    proxy_protocol on;
     proxy_connect_timeout 5s;
     proxy_timeout 10m;
     proxy_pass \$rp_backend;
 }
 EOF
   chmod 644 "$STREAM_CONF"
-  ok "已写入 ${STREAM_CONF}"
+  ok "已写入 ${STREAM_CONF}（Xray 中继 127.0.0.1:${RELAY_PORT}，PROXY protocol）"
 }
 
 migrate_nginx_https_sites() {
@@ -718,11 +740,76 @@ migrate_nginx_https_sites() {
   printf '%s\n' "$effective" > "$eff_file"
 
   local stage_out
-  if ! stage_out="$(python3 - "$NGINX_CONF" "$STREAM_CONF" "$FALLBACK_PORT" "$stage_dir" "$eff_file" <<'PY'
+  if ! stage_out="$(python3 - "$NGINX_CONF" "$STREAM_CONF" "$FALLBACK_PORT" "$NGINX_REALIP" "$stage_dir" "$eff_file" "$LISTEN_PORT" <<'PY'
 import fnmatch, os, re, sys
 
-nginx_conf, stream_conf, fallback_port, stage_dir, eff_file = sys.argv[1:6]
+nginx_conf, stream_conf, fallback_port, realip, stage_dir, eff_file, listen_port = sys.argv[1:8]
 listen_re = re.compile(r'^([ \t]*)listen[ \t]+([^;]+);([ \t]*(?:#[^\r\n]*)?)(\r?\n)?$')
+realip_re = re.compile(r'^[ \t]*real_ip_header[ \t]+proxy_protocol[ \t]*;')
+port_redirect_re = re.compile(r'^[ \t]*port_in_redirect[ \t]')
+if_re = re.compile(r'^[ \t]*if[ \t]*\(')
+force_https_re = re.compile(r'\$server_port[ \t]*(!~\*?|!=|==|=|~\*?)[ \t]*["\']?443(?![0-9])["\']?')
+forwarded_port_re = re.compile(r'^([ \t]*proxy_set_header[ \t]+[Xx]-[Ff]orwarded-[Pp]ort[ \t]+)\$server_port([ \t]*;)')
+fallback_listen = '127.0.0.1:%s' % fallback_port
+
+
+def strip_code(line):
+    out, i, n = [], 0, len(line)
+    while i < n:
+        c = line[i]
+        if c == '#':
+            break
+        if c in '"\'':
+            quote = c
+            i += 1
+            while i < n and line[i] != quote:
+                i += 2 if line[i] == '\\' else 1
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return ''.join(out)
+
+
+def brace_delta(line):
+    code = strip_code(line)
+    return code.count('{') - code.count('}')
+
+
+def block_span(lines, idx):
+    depth, lo, hi = 0, idx, idx + 1
+    while lo > 0:
+        lo -= 1
+        depth += brace_delta(lines[lo])
+        if depth > 0:
+            break
+    depth = 0
+    while hi < len(lines):
+        depth += brace_delta(lines[hi])
+        if depth < 0:
+            break
+        hi += 1
+    return lo, hi
+
+
+def direct_lines(lines, lo, hi):
+    depth, out = 0, []
+    for j in range(lo, hi):
+        if depth == 1:
+            out.append(j)
+        depth += brace_delta(lines[j])
+    return out
+
+
+def rewrite_port_checks(line):
+    code = strip_code(line)
+    if not code.strip():
+        return line
+    new = line
+    if if_re.match(code):
+        new = force_https_re.sub(
+            lambda m: '$scheme %s "https"' % ('!=' if m.group(1).startswith('!') else '='), new, count=1)
+    return forwarded_port_re.sub(lambda m: '%s%s%s' % (m.group(1), listen_port, m.group(2)), new, count=1)
 
 
 def find_stream_block(text):
@@ -843,7 +930,7 @@ with open(eff_file, encoding='utf-8') as f:
         effective.append((p, rp))
 
 os.makedirs(stage_dir, exist_ok=True)
-idx = 0
+idx, quic_total = 0, 0
 for orig, real in effective:
     if real == stream_conf_real:
         continue
@@ -868,10 +955,28 @@ for orig, real in effective:
         sys.stderr.write('[WARN] 无法读取 %s: %s\n' % (real, e))
         continue
 
-    changed, out = 0, []
-    for ln in lines:
+    blocks = set()
+    for i, ln in enumerate(lines):
         mm = listen_re.match(ln)
         if not mm:
+            continue
+        parts = mm.group(2).strip().split()
+        if parts and 'quic' not in parts[1:] and (is_port_443(parts[0]) or parts[0] == fallback_listen):
+            blocks.add(block_span(lines, i))
+    inside = bytearray(len(lines))
+    for lo, hi in blocks:
+        for j in range(lo, hi):
+            inside[j] = 1
+
+    moved, touched, quic, out, done = 0, 0, 0, [], set()
+    for i, ln in enumerate(lines):
+        mm = listen_re.match(ln)
+        if not mm:
+            if inside[i]:
+                new = rewrite_port_checks(ln)
+                if new != ln:
+                    touched += 1
+                ln = new
             out.append(ln)
             continue
         indent, args, trailing, nl = mm.group(1), mm.group(2).strip(), mm.group(3), mm.group(4) or ''
@@ -879,37 +984,75 @@ for orig, real in effective:
         if not parts:
             out.append(ln)
             continue
-        spec = parts[0]
-        if not is_port_443(spec):
+        spec, flags = parts[0], parts[1:]
+        if 'quic' in flags:
+            if is_port_443(spec):
+                quic += 1
             out.append(ln)
             continue
-        if spec.startswith('['):
+        if spec.startswith('[') and is_port_443(spec):
             out.append('%s# %s' % (indent, ln.lstrip()))
-            changed += 1
+            moved += 1
             continue
-        rest = args[len(spec):]
-        out.append('%slisten 127.0.0.1:%s%s;%s%s' % (indent, fallback_port, rest, trailing, nl))
-        changed += 1
-    if changed:
+        if not is_port_443(spec) and spec != fallback_listen:
+            out.append(ln)
+            continue
+        flags = [flag for flag in flags if flag != 'proxy_protocol']
+        flags.append('proxy_protocol')
+        new = '%slisten %s%s;%s%s' % (indent, fallback_listen, ''.join(' %s' % flag for flag in flags), trailing, nl or '\n')
+        if new != ln:
+            if is_port_443(spec):
+                moved += 1
+            else:
+                touched += 1
+        out.append(new)
+        lo, hi = block_span(lines, i)
+        if (lo, hi) in done:
+            continue
+        done.add((lo, hi))
+        if realip == '1' and not any(realip_re.match(other) for other in lines[lo:hi]):
+            out.append('%sset_real_ip_from 127.0.0.1;%s' % (indent, nl or '\n'))
+            out.append('%sreal_ip_header proxy_protocol;%s' % (indent, nl or '\n'))
+            touched += 1
+        direct = direct_lines(lines, lo, hi)
+        if not any(port_redirect_re.match(lines[j]) for j in direct):
+            out.append('%sport_in_redirect off;%s' % (indent, nl or '\n'))
+            touched += 1
+    quic_total += quic
+    if moved or touched:
         staged = os.path.join(stage_dir, '%d.conf' % idx)
         idx += 1
         with open(staged, 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
             f.writelines(out)
-        print('MIGRATE\t%s\t%s\t%d' % (real, staged, changed))
+        print('MIGRATE\t%s\t%s\t%d\t%d' % (real, staged, moved, touched))
+
+if quic_total:
+    print('QUIC\t%d' % quic_total)
 PY
 )"; then
     die "Nginx 443 迁移预检失败（请查看上方错误信息）"
   fi
 
-  local tag path staged count
-  while IFS=$'\t' read -r tag path staged count; do
+  local tag path staged moved touched
+  while IFS=$'\t' read -r tag path staged moved touched; do
     [ "$tag" = "MIGRATE" ] || continue
     backup_path "$path"
     cat "$staged" > "$path"
     MIGRATED_FILES+=("$path")
-    MIGRATED_LISTEN_COUNT=$((MIGRATED_LISTEN_COUNT + count))
-    log "已迁移 ${path} 中的 ${count} 条 443 监听 -> 127.0.0.1:${FALLBACK_PORT}"
+    MIGRATED_LISTEN_COUNT=$((MIGRATED_LISTEN_COUNT + moved))
+    if [ "$moved" -gt 0 ]; then
+      MIGRATED_INFO+=("listen 443 -> 127.0.0.1:${FALLBACK_PORT}，PROXY protocol")
+      log "已迁移 ${path} 中的 ${moved} 条 443 监听 -> 127.0.0.1:${FALLBACK_PORT}（站点内按端口判断 HTTPS 与跳转端口的写法已同步修正）"
+    else
+      MIGRATED_INFO+=("127.0.0.1:${FALLBACK_PORT} 站点补齐配套指令")
+      log "已为 ${path} 的 127.0.0.1:${FALLBACK_PORT} 站点补齐配套指令（PROXY protocol、HTTPS 判断、跳转端口）"
+    fi
   done <<< "$stage_out"
+  quic="$(awk -F '\t' '$1 == "QUIC" { s += $2 } END { print s + 0 }' <<< "$stage_out")"
+  if [ "$quic" -gt 0 ]; then
+    QUIC_LISTEN_COUNT="$quic"
+    log "另有 ${quic} 条 QUIC(HTTP/3) 监听保持 ${LISTEN_PORT}/udp 直连（不经过 stream 分流）"
+  fi
 
   if [ "$MIGRATED_LISTEN_COUNT" -eq 0 ]; then
     log "未发现需要迁移的 443 HTTPS 站点（仅 stream 使用 443）"
@@ -1371,6 +1514,9 @@ check_nginx_listeners() {
     esac
   done <<< "$addrs"
 
+  lines="$(port_lines "$RELAY_PORT")"
+  [ -n "$lines" ] && printf '%s\n' "$lines" | grep -q '"nginx"' || return 1
+
   if [ "$MIGRATED_LISTEN_COUNT" -gt 0 ]; then
     lines="$(port_lines "$FALLBACK_PORT")"
     [ -n "$lines" ] && printf '%s\n' "$lines" | grep -q '"nginx"' || return 1
@@ -1405,7 +1551,7 @@ apply_nginx_changes() {
   sleep 1
   if ! check_nginx_listeners; then
     warn "监听校验失败，当前相关监听："
-    ss -lntp 2>/dev/null | awk -v p1=":${LISTEN_PORT}" -v p2=":${FALLBACK_PORT}" -v p3=":${XRAY_PORT}" -v p4=":${PANEL_PORT}" -v p5=":${NODE_PORT}" 'index($4,p1)||index($4,p2)||index($4,p3)||index($4,p4)||index($4,p5)' >&2 || true
+    ss -lntp 2>/dev/null | awk -v p1=":${LISTEN_PORT}" -v p2=":${FALLBACK_PORT}" -v p3=":${RELAY_PORT}" -v p4=":${XRAY_PORT}" -v p5=":${PANEL_PORT}" -v p6=":${NODE_PORT}" 'index($4,p1)||index($4,p2)||index($4,p3)||index($4,p4)||index($4,p5)||index($4,p6)' >&2 || true
     warn "自动回滚本次部署 ..."
     do_rollback || true
     die "Nginx stream ${LISTEN_PORT} 未按预期生效（是否还有站点占用 443？），已自动回滚"
@@ -1424,7 +1570,7 @@ ensure_firewall_443() {
       touch "${STATE_DIR}/ufw_added"
     fi
   else
-    log "未检测到启用的 UFW（或由面板/其他防火墙管理），请确认公网 ${LISTEN_PORT}/tcp 已放行；${XRAY_PORT}/${FALLBACK_PORT}/${PANEL_PORT}/${NODE_PORT} 无需放行"
+    log "未检测到启用的 UFW（或由面板/其他防火墙管理），请确认公网 ${LISTEN_PORT}/tcp 已放行；${XRAY_PORT}/${FALLBACK_PORT}/${RELAY_PORT}/${PANEL_PORT}/${NODE_PORT} 无需放行"
   fi
 }
 
@@ -1436,7 +1582,7 @@ run_self_test() {
 
   if "$NGINX_BIN" -t >/dev/null 2>&1; then ok "nginx -t 通过"; else warn "nginx -t 失败"; all_ok=0; fi
 
-  local lines addrs code
+  local lines addrs code stale
   lines="$(port_lines "$LISTEN_PORT")"
   if [ -n "$lines" ] && printf '%s\n' "$lines" | grep -q '"nginx"'; then
     ok "stream ${LISTEN_PORT} 监听正常（nginx）：$(printf '%s\n' "$lines" | awk '{print $4}' | sort -u | tr '\n' ' ')"
@@ -1444,15 +1590,65 @@ run_self_test() {
     warn "stream ${LISTEN_PORT} 未由 nginx 监听"; all_ok=0
   fi
 
-  if [ "$MIGRATED_LISTEN_COUNT" -gt 0 ]; then
-    lines="$(port_lines "$FALLBACK_PORT")"
-    if [ -n "$lines" ] && printf '%s\n' "$lines" | grep -q '"nginx"'; then
+  lines="$(port_lines "$RELAY_PORT")"
+  if [ -n "$lines" ] && printf '%s\n' "$lines" | grep -q '"nginx"'; then
+    ok "Xray 中继 ${RELAY_PORT} 监听正常（nginx，PROXY protocol）"
+  else
+    warn "Xray 中继 ${RELAY_PORT} 未由 nginx 监听"; all_ok=0
+  fi
+
+  lines="$(port_lines "$FALLBACK_PORT")"
+  if [ "$MIGRATED_LISTEN_COUNT" -gt 0 ] || [ -n "$lines" ]; then
+    if printf '%s\n' "$lines" | grep -q '"nginx"'; then
       ok "本地 HTTPS 回退 ${FALLBACK_PORT} 监听正常（nginx）"
     else
       warn "本地 HTTPS 回退 ${FALLBACK_PORT} 未监听"; all_ok=0
     fi
   else
     log "原配置中没有公网 443 HTTPS 站点，无需迁移；${FALLBACK_PORT} 回退端口当前无站点监听（不影响代理与现有 80 站点）"
+  fi
+
+  stale="$("$NGINX_BIN" -T 2>/dev/null | grep -E "^[[:space:]]*listen[[:space:]]+127\.0\.0\.1:${FALLBACK_PORT}([[:space:]][^;]*)?;" | grep -v -e proxy_protocol -e quic || true)"
+  if [ -n "$stale" ]; then
+    warn "以下站点监听缺少 proxy_protocol 参数，经 ${LISTEN_PORT} 访问会失败（重新运行本脚本可修复）："
+    printf '%s\n' "$stale" >&2
+    all_ok=0
+  fi
+
+  legacy="$(python3 - "$NGINX_BIN" "$FALLBACK_PORT" <<'PY'
+import re, subprocess, sys
+
+out = subprocess.run([sys.argv[1], "-T"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+fallback = re.escape(sys.argv[2])
+path, migrated, legacy, hits = "", False, False, []
+for raw in out.decode("utf-8", "replace").splitlines():
+    m = re.match(r"# configuration file (.+):$", raw)
+    if m:
+        if migrated and legacy:
+            hits.append(path)
+        path, migrated, legacy = m.group(1), False, False
+    elif re.match(r"\s*listen\s+127\.0\.0\.1:%s\b" % fallback, raw):
+        migrated = True
+    elif re.match(r"\s*if\s*\(\s*\$server_port\s*(?:!=|!~\*?)\s*[\"']?443", raw):
+        legacy = True
+if migrated and legacy:
+    hits.append(path)
+sys.stdout.write("\n".join(hits))
+PY
+)"
+  if [ -n "$legacy" ]; then
+    warn "以下站点仍按端口 ${LISTEN_PORT} 判断是否 HTTPS，经 ${LISTEN_PORT} 访问会循环重定向（重新运行本脚本可修复）："
+    printf '%s\n' "$legacy" >&2
+    all_ok=0
+  fi
+
+  if [ "$QUIC_LISTEN_COUNT" -gt 0 ]; then
+    lines="$(port_lines "$LISTEN_PORT" u)"
+    if [ -n "$lines" ] && printf '%s\n' "$lines" | grep -q '"nginx"'; then
+      ok "站点 QUIC(HTTP/3) ${LISTEN_PORT}/udp 由 nginx 直接监听（不经过 stream 分流）"
+    else
+      warn "${LISTEN_PORT}/udp 未由 nginx 监听，站点 HTTP/3 不可用（TCP 访问不受影响）"; all_ok=0
+    fi
   fi
 
   if service_running "$PANEL_SERVICE"; then
@@ -1523,14 +1719,17 @@ PY
 }
 
 print_summary() {
-  local test_status="$1" f owner xray_state="未启动（待面板初始化）"
+  local test_status="$1" i owner xray_state="未启动（待面板初始化）"
   if [ "$XRAY_READY" = 1 ]; then
     xray_state="已监听"
   fi
   owner="$(panel_owner)"
   echo
   echo "==================== 部署完成 ===================="
-  echo "Nginx stream : 0.0.0.0:${LISTEN_PORT}  (SNI=${REALITY_SNI} -> 127.0.0.1:${XRAY_PORT}; 其他/无 SNI -> 127.0.0.1:${FALLBACK_PORT})"
+  echo "Nginx stream : 0.0.0.0:${LISTEN_PORT}  (SNI=${REALITY_SNI} -> Xray；其他/无 SNI -> 127.0.0.1:${FALLBACK_PORT}；站点经 PROXY protocol 保留访客真实 IP)"
+  if [ "$QUIC_LISTEN_COUNT" -gt 0 ]; then
+    echo "HTTP/3       : ${LISTEN_PORT}/udp 由站点 Nginx 直接监听（${QUIC_LISTEN_COUNT} 条监听，不经过 stream 分流，访客真实 IP 无需 PROXY protocol）"
+  fi
   echo "PasarGuard   : Docker Compose 项目 ${COMPOSE_PROJECT}（network_mode: host，SQLite）"
   echo "面板         : http://127.0.0.1:${PANEL_PORT}/dashboard/"
   echo "node         : ${XRAY_LISTEN_ADDR}:${NODE_PORT}（${NODE_PROTOCOL}）"
@@ -1555,10 +1754,8 @@ print_summary() {
   if [ "$NGINX_CONF_CHANGED" = 1 ]; then
     echo "  - ${NGINX_CONF} (stream 块内加入 include)"
   fi
-  for f in "${MIGRATED_FILES[@]:-}"; do
-    if [ -n "$f" ]; then
-      echo "  - ${f} (listen 443 -> 127.0.0.1:${FALLBACK_PORT})"
-    fi
+  for i in $(seq 0 $(( ${#MIGRATED_FILES[@]} - 1 ))); do
+    echo "  - ${MIGRATED_FILES[$i]} (${MIGRATED_INFO[$i]})"
   done
   echo "  - ${PANEL_DB} (SQLite)"
   echo "  - ${CRED_FILE} (凭据，权限 600)"

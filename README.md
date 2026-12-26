@@ -10,10 +10,12 @@
 ## 功能
 
 - 公网 `443` 仅由 Nginx stream（`ssl_preread`）监听，按 TLS SNI 分流：
-  - SNI 为伪装域名 → `127.0.0.1:1443`（Xray VLESS + Reality + `xtls-rprx-vision`）
+  - SNI 为伪装域名 → Xray VLESS + Reality + `xtls-rprx-vision`（经 `127.0.0.1:8444` 中继去除 PROXY protocol 头后转发到 `127.0.0.1:1443`）
   - 其他 SNI / 无 SNI → `127.0.0.1:8443`（本地 HTTPS 站点回退）
 - Xray 仅监听 `127.0.0.1:1443`，不直接暴露公网。
-- 现有 HTTPS 站点仅把 `listen 443` 迁移为 `listen 127.0.0.1:8443`，域名、证书、站点内容不动。
+- 现有 HTTPS 站点仅把 `listen 443` 迁移为 `listen 127.0.0.1:8443`，域名、证书、站点内容不动；stream 通过 PROXY protocol 传递访客地址，站点日志与按 IP 的访问限制看到的仍是访客真实 IP。
+- 开启 HTTP/3 的站点，其 `listen 443 quic`（UDP 监听）保持不变，仍由 Nginx 直接提供服务。
+- 站点内依赖监听端口的写法随迁移同步修正（面板“强制 HTTPS”生成的按端口判断、`X-Forwarded-Port`、Nginx 自动跳转带端口），站点行为与迁移前一致。
 - 安装官方 Xray-core（GitHub Release，SHA2-256 校验），systemd 管理，专用无登录用户 `xray` 运行。
 - 幂等重跑；`--rollback` 一键回滚；部署后自动自检；失败自动回滚。
 - 内置 Clash 配置模板：端口、地址、凭据均为占位符，不写死；按 GeoIP / GeoSite 分流（大陆直连、国外走代理），渲染输出 `/root/clash-reality.yaml`。
@@ -198,32 +200,39 @@ proxies:
 客户端 / 普通访问
       │  :443
       ▼
-Nginx stream (ssl_preread，仅读取 SNI，不解密)
-      ├─ SNI == 伪装域名 ────────► 127.0.0.1:1443  Xray VLESS + Reality + Vision
-      │                                               └─ 回落/伪装到 <REALITY_SNI>:443
-      └─ 其他 SNI / 无 SNI ──────► 127.0.0.1:8443  Nginx HTTPS 站点（原 443 站点迁移至此）
+Nginx stream (ssl_preread，仅读取 SNI，不解密；proxy_protocol on)
+      ├─ SNI == 伪装域名 ────────► 127.0.0.1:8444  Nginx 中继（去除 PROXY 头）
+      │                                             └─► 127.0.0.1:1443  Xray VLESS + Reality + Vision
+      │                                                                   └─ 回落/伪装到 <REALITY_SNI>:443
+      └─ 其他 SNI / 无 SNI ──────► 127.0.0.1:8443  Nginx HTTPS 站点（原 443 站点迁移至此，
+                                                    经 PROXY protocol 取回访客真实 IP）
 ```
 
-- 公网监听：`0.0.0.0:443` 与 `[::]:443`（Nginx stream）；Xray 仅监听 `127.0.0.1:1443`。
-- 原 HTTPS 站点只改 `listen`：`443` → `127.0.0.1:8443`；IPv6 `[::]:443` 行注释停用（公网 IPv6 由 stream 统一接收入口后转发到 `127.0.0.1:8443`）。
+- 公网监听：`0.0.0.0:443` 与 `[::]:443`（Nginx stream）；Xray 仅监听 `127.0.0.1:1443`；`8444`（中继）与 `8443`（HTTPS 站点）仅回环。
+- 原 HTTPS 站点只改 `listen`：`443` → `127.0.0.1:8443 proxy_protocol`，并在该 `server` 块内加入 `set_real_ip_from 127.0.0.1;` 与 `real_ip_header proxy_protocol;`；IPv6 `[::]:443` 行注释停用（公网 IPv6 由 stream 统一接收入口后转发到 `127.0.0.1:8443`）。
+- stream 只接管 TCP 443：站点里带 `quic` 参数的监听（HTTP/3，UDP）保持原样，不经过 stream。
+- 监听端口变成 `8443` 后，站点里依赖端口的写法会失效，脚本在被迁移的 `server` 块内同步修正：
+  - `if ($server_port != 443)` / `!~ 443` 这类“是否 HTTPS”的判断改为 `if ($scheme != "https")`（否则 HTTPS 请求会循环重定向）；
+  - `proxy_set_header X-Forwarded-Port $server_port;` 改为公网端口 `443`；
+  - 加入 `port_in_redirect off;`，Nginx 自动生成的跳转（如目录补斜杠）不会带上 `8443`。
 - 80 端口及其他已有端口不变。
 - Xray 配置权限 `640 root:xray`，以系统用户 `xray` 运行。
 
 ## 脚本流程
 
-1. **预检**：root 权限、依赖命令、Nginx stream / `ssl_preread` 模块、当前 `nginx -t`、端口占用（443/8443 仅允许 nginx，1443 仅允许 xray）、`CLASH_MIXED_PORT` 合法、`CLASH_TEMPLATE`（若指定）可读。
+1. **预检**：root 权限、依赖命令、Nginx stream / `ssl_preread` 模块、当前 `nginx -t`、端口占用（443/8443/8444 仅允许 nginx，1443 仅允许 xray）、`CLASH_MIXED_PORT` 合法、`CLASH_TEMPLATE`（若指定）可读；检测 Nginx 是否带 `http_realip_module`。
 2. **安装 Xray-core**：下载官方 Release 安装包（amd64 / arm64），用 `.dgst` 做 SHA2-256 校验，安装到 `/usr/local/bin/xray`。
 3. **生成凭据**：首次安装随机生成 UUID（`xray uuid`）、X25519 密钥对（`xray x25519`）、16 位十六进制 shortId（`openssl rand -hex 8`）；保存到 `/root/xray-reality/credentials.env`（600），重跑自动复用；凭据文件丢失但配置存在时从配置解析复用。
 4. **写入 Xray 配置与服务**：`/usr/local/etc/xray/config.json`（VLESS + Reality + Vision，监听 `127.0.0.1:1443`，`dest/serverNames` 为伪装域名）；`xray run -test` 校验后创建 systemd 服务并启动。
-5. **写入 Nginx stream 配置**：`<nginx_conf_dir>/stream.d/reality-sni.conf`（`map $ssl_preread_server_name` + upstream + `ssl_preread on`）；在主配置已有的顶层 `stream {}` 块内加入 include（无顶层 stream 块时在文件末尾新建）。
-6. **迁移 443 站点**：通过 `nginx -T` 获取生效配置，将非 stream 上下文中 `listen ...443` 改写为 `127.0.0.1:8443`（保留 `ssl/http2/default_server` 等参数）；原文件备份到 `/root/xray-reality/backup/files/`，清单写入 `manifest.tsv`。
+5. **写入 Nginx stream 配置**：`<nginx_conf_dir>/stream.d/reality-sni.conf`（`map $ssl_preread_server_name` + upstream + `ssl_preread on` + `proxy_protocol on`，以及去除 PROXY 头的 Xray 中继 `127.0.0.1:8444`）；在主配置已有的顶层 `stream {}` 块内加入 include（无顶层 stream 块时在文件末尾新建）。
+6. **迁移 443 站点**：通过 `nginx -T` 获取生效配置，将非 stream 上下文中 `listen ...443` 改写为 `127.0.0.1:8443 ... proxy_protocol`（保留 `ssl/http2/default_server` 等参数；带 `quic` 参数的 HTTP/3 监听是 UDP，保持不变），并在该 `server` 块加入 realip 指令（Nginx 带 `http_realip_module` 时）与 `port_in_redirect off;`，同时把块内按端口 443 判断 HTTPS 的条件和 `X-Forwarded-Port $server_port` 改为不依赖监听端口的写法；重跑时已迁移的站点会自动补齐。原文件备份到 `/root/xray-reality/backup/files/`，清单写入 `manifest.tsv`。
 7. **应用 Nginx**：`nginx -t` 通过后：
-   - 无站点迁移：`reload`；
+   - 无站点从 443 迁移：`reload`；
    - 有站点从 443 迁移：`restart`（reload 无法把被 http 占用的 443 socket 换绑给 stream，会报 `Address already in use`）。
    - 应用后校验监听；失败自动回滚。
-8. **防火墙**：UFW 启用且未放行 `443/tcp` 时添加规则；不开放 `1443`/`8443`。
+8. **防火墙**：UFW 启用且未放行 `443/tcp` 时添加规则；不开放 `1443`/`8443`/`8444`。
 9. **渲染 Clash 配置**：读取内置模板（可用 `CLASH_TEMPLATE` 指定外部模板）并替换占位符，写入 `/root/clash-reality.yaml`（600）。
-10. **自检**：`nginx -t`、监听与绑定地址、SNI TLS 探测、临时 Xray 客户端经 `127.0.0.1:443` 端到端访问外网。
+10. **自检**：`nginx -t`、监听与绑定地址（含中继 `8444`；站点有 HTTP/3 监听时还包括 `443/udp`）、`8443` 监听是否都带 `proxy_protocol`、是否仍有站点按端口 443 判断 HTTPS（会导致循环重定向）、SNI TLS 探测、临时 Xray 客户端经 `127.0.0.1:443` 端到端访问外网。
 11. **回滚**：按清单逆序恢复原文件、删除本次新建文件、停止并移除 xray 服务与用户、重启 Nginx 恢复原配置。
 
 ## 默认路径
@@ -249,13 +258,26 @@ Nginx stream (ssl_preread，仅读取 SNI，不解密)
  }
 ```
 
-已迁移站点的 `listen` 改动示意：
+已迁移站点的 `listen` 改动示意（站点开启了 HTTP/3 时，`listen 443 quic;` 一行保持原样）：
 
 ```diff
+     listen 443 quic;
 -    listen 443 ssl http2;
 -    listen [::]:443 ssl http2;
-+    listen 127.0.0.1:8443 ssl http2;
++    listen 127.0.0.1:8443 ssl http2 proxy_protocol;
++    set_real_ip_from 127.0.0.1;
++    real_ip_header proxy_protocol;
++    port_in_redirect off;
 +    # listen [::]:443 ssl http2;
+```
+
+站点内按端口 443 判断 HTTPS 的写法（面板“强制 HTTPS”生成）同步改为按协议判断，反代站点传给后端的端口取公网端口：
+
+```diff
+-    if ($server_port != 443) {
++    if ($scheme != "https") {
+-        proxy_set_header X-Forwarded-Port $server_port;
++        proxy_set_header X-Forwarded-Port 443;
 ```
 
 ## Clash 配置与兼容性
@@ -270,7 +292,8 @@ Nginx stream (ssl_preread，仅读取 SNI，不解密)
 
 ```bash
 nginx -t
-ss -lntp | grep -E ':(443|8443|1443)\b'
+ss -lntp | grep -E ':(443|8443|8444|1443)\b'
+ss -lnup | grep -E ':443\b'   # 站点开启 HTTP/3 时，应看到 nginx 的 UDP 443
 systemctl status xray --no-pager
 cat /www/server/nginx/conf/stream.d/reality-sni.conf 2>/dev/null || cat /etc/nginx/stream.d/reality-sni.conf
 cat /root/clash-reality.yaml
@@ -279,7 +302,7 @@ cat /root/clash-reality.yaml
 预期结果：
 
 - `nginx -t` 通过。
-- 443 由 nginx 监听（`0.0.0.0:443` / `[::]:443`）；Xray 仅监听 `127.0.0.1:1443`；如有迁移站点则 nginx 监听 `127.0.0.1:8443`。
+- 443 由 nginx 监听（`0.0.0.0:443` / `[::]:443`）；nginx 监听 `127.0.0.1:8444`（Xray 中继）；Xray 仅监听 `127.0.0.1:1443`；如有迁移站点则 nginx 监听 `127.0.0.1:8443`。站点开启了 HTTP/3 时，`443/udp` 同样由 nginx 监听（QUIC 直连站点，不经过 stream）。
 - SNI 探测返回伪装域名的真实证书：
   ```bash
   printf '' | openssl s_client -connect 127.0.0.1:443 -servername <REALITY_SNI> 2>/dev/null | openssl x509 -noout -subject
@@ -289,14 +312,33 @@ cat /root/clash-reality.yaml
 
 ## 注意事项与排错
 
-- **面板环境**：若面板更新/保存设置覆盖了 `nginx.conf`，重跑脚本可补回 include；面板新建 HTTPS 站点会写 `listen 443`，与 stream 冲突，新建后重跑脚本或手动将其改为 `listen 127.0.0.1:8443`。不要另行添加 443 的 TCP 代理。
+- **面板环境**：若面板更新/保存设置覆盖了 `nginx.conf`，重跑脚本可补回 include。不要另行添加 443 的 TCP 代理。
+- **新建 HTTPS 站点**：面板会给新站点写回 `listen 443`，与 stream 冲突（面板通常显示保存成功，但 Nginx 实际重载失败，新站点的 HTTPS 打不开）。在站点开启 SSL 之后二选一：
+  1. 重跑 `bash /root/install-xray.sh`（幂等，自动迁移并重启 Nginx）；
+  2. 在面板的站点配置文件里手动修改后保存：
+
+     ```nginx
+     listen 127.0.0.1:8443 ssl http2 proxy_protocol;
+     set_real_ip_from 127.0.0.1;
+     real_ip_header proxy_protocol;
+     port_in_redirect off;
+     ```
+
+     并注释掉 `listen [::]:443` 那一行；带 `quic` 的那一行（HTTP/3）不要改；站点开启了“强制 HTTPS”时，把 `if ($server_port != 443)` 改成 `if ($scheme != "https")`。漏掉 `proxy_protocol` 会导致该站点经 443 访问失败，脚本自检会列出这类监听。纯 HTTP（80）站点不受影响。
+- **HTTP/3（QUIC）**：stream 只接管 TCP 443，站点配置里的 `listen 443 quic;` 是 UDP 监听，脚本原样保留，HTTP/3 照常由 Nginx 直接提供服务，访客 IP 也无需 PROXY protocol。不要给带 `quic` 的监听加 `proxy_protocol`，Nginx 不允许两者同用（`nginx -t` 报 `"proxy_protocol" parameter is incompatible with "quic"`）。
 - **开启本机代理时面板/SSH 打不开**：浏览器或系统代理会把发往服务器 IP 的流量送入代理，面板的非常规端口可能被代理拒绝或回环失败。将服务器 IP 设为直连（`IP-CIDR,<SERVER_IP>/32,DIRECT,no-resolve` 或系统代理绕过列表），或访问面板时关闭代理；脚本渲染的配置已内置服务器 IP 直连规则。
 - **内网域名访问一直转圈**：私网 IP 规则不带 `no-resolve`，解析到私网地址的域名（如 A 记录指向 `192.168.x.x` 的 `nas.example.com`）会自动命中私网网段直连；如果开启 fake-ip / TUN 后仍被发往代理，把内网域名后缀加入客户端 fake-ip-filter，或显式添加 `DOMAIN-SUFFIX,<域名后缀>,DIRECT`。确认客户端为“规则”模式。客户端里 `DIRECT` 显示 `Timeout` 通常只是测速 URL（如 gstatic）直连被阻断，不代表直连不可用，可更换测速地址或忽略。
 - **找不到模板**：仅在设置了 `CLASH_TEMPLATE` 时才会读取外部模板，请确认路径存在可读；默认使用内置模板无需额外文件。模板存在未知 `{{...}}` 占位符时脚本会报错并列出。
 - **`REALITY authentication failed`**：确认 `support-x25519mlkem768: true`、客户端内核较新；核对 `public-key`、`short-id`、`servername` 与 `/root/xray-reality/credentials.env` 一致；确认服务器时间同步（`timedatectl`）。
-- **443 端口冲突**：检查是否有站点仍 `listen ...443`：
+- **站点访客 IP**：stream 通过 PROXY protocol 把访客地址传给 `127.0.0.1:8443` 的站点，迁移时已在站点 `server` 块加入 realip 指令，访问日志与按 IP 的访问限制看到的都是访客真实 IP。Nginx 未编译 `http_realip_module` 时脚本会给出提示：站点照常工作，但 `$remote_addr` 为 `127.0.0.1`，可在日志格式中改用 `$proxy_protocol_addr`。
+- **HTTPS 打不开，浏览器提示 `ERR_TOO_MANY_REDIRECTS`**：站点里仍有按端口 443 判断 HTTPS 的写法（面板“强制 HTTPS”生成的 `if ($server_port != 443)`），监听迁到 `8443` 后每个 HTTPS 请求都会被再次重定向。面板重新保存站点设置、或重新开关“强制 HTTPS”时会把这种写法写回配置；重跑脚本即可修正，脚本自检也会列出这类站点：
   ```bash
-  grep -rn 'listen.*443' /www/server/panel/vhost/nginx /www/server/nginx/conf /etc/nginx 2>/dev/null
+  grep -rn 'server_port.*443' /www/server/panel/vhost/nginx 2>/dev/null
+  ```
+- **PHP 程序读到的 `SERVER_PORT`**：PHP-FPM 通过 FastCGI 拿到的端口是站点的监听端口 `8443`（`fastcgi.conf` 里的 `SERVER_PORT $server_port`）。绝大多数程序只看域名与 `HTTPS`，不受影响；个别程序会用它拼接带端口的链接，如遇到可在程序侧改为信任反向代理头。
+- **443 端口冲突**：检查是否有站点仍 `listen ...443`（带 `quic` 的是合法的 HTTP/3 监听，排除在外）：
+  ```bash
+  grep -rn 'listen.*443' /www/server/panel/vhost/nginx /www/server/nginx/conf /etc/nginx 2>/dev/null | grep -v quic
   ```
   重跑脚本会自动迁移。
 - **日志**：`journalctl -u xray -n 50 --no-pager`；Nginx 日志路径见 Nginx 配置（通常为 `/var/log/nginx/error.log` 或面板日志目录）。
