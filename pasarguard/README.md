@@ -33,6 +33,12 @@ cd pasarguard
 bash install.sh
 ```
 
+部署之后，面板新建了 HTTPS 站点或把站点配置改回了 443，不需要重跑部署（见下文「只迁移站点」）：
+
+```bash
+bash install.sh --migrate
+```
+
 脚本会：
 
 1. 检查 Docker Compose、Nginx stream 模块、端口占用
@@ -112,7 +118,7 @@ ss -lntp | grep -E ':(443|1443)\b'
 
 可以照常新建。纯 HTTP（80）站点不受影响；开启 SSL 的站点，面板会写回 `listen 443`，与 stream 冲突（面板通常显示保存成功，但 Nginx 实际重载失败，新站点的 HTTPS 打不开）。面板保存已有站点的设置时同样会写回。开启 SSL 之后二选一：
 
-1. 重跑 `bash install.sh`（幂等，自动迁移并重启 Nginx）；
+1. 执行 `bash install.sh --migrate`（只迁移站点并 reload Nginx，正在处理的请求不中断）；
 2. 在面板的站点配置文件里手动修改后保存：
 
    ```nginx
@@ -128,7 +134,21 @@ ss -lntp | grep -E ':(443|1443)\b'
 
 站点的 HTTP/3 不受影响：`listen 443 quic;` 是 UDP 监听，不经过 stream，脚本不会改动它，访客 IP 也无需 PROXY protocol。不要给带 `quic` 的监听加 `proxy_protocol`，Nginx 不允许两者同用（`nginx -t` 报 `"proxy_protocol" parameter is incompatible with "quic"`）。
 
-**HTTPS 打不开、浏览器提示 `ERR_TOO_MANY_REDIRECTS`**：站点里还有按端口 443 判断 HTTPS 的写法。面板“强制 HTTPS”生成的是 `if ($server_port != 443)`，监听迁到 `8443` 后每个 HTTPS 请求都会被再次重定向；重新保存站点设置或重新开关“强制 HTTPS”会把它写回。重跑 `bash install.sh` 即可修正，自检会列出这类站点。
+**HTTPS 打不开、浏览器提示 `ERR_TOO_MANY_REDIRECTS`**：站点里还有按端口 443 判断 HTTPS 的写法。面板“强制 HTTPS”生成的是 `if ($server_port != 443)`，监听迁到 `8443` 后每个 HTTPS 请求都会被再次重定向；重新保存站点设置或重新开关“强制 HTTPS”会把它写回。执行 `bash install.sh --migrate` 即可修正，自检会列出这类站点。
+
+## 只迁移站点：`--migrate`
+
+面板改写了 Nginx 配置之后（新建 HTTPS 站点、重新保存站点设置、`nginx.conf` 被覆盖丢了 stream include），不必重跑完整部署：
+
+```bash
+bash install.sh --migrate
+```
+
+只处理 Nginx：预检、补回 stream include、迁移 / 修正站点、`nginx -t` 通过后生效并自检。不改动 PasarGuard 容器、数据库与 Xray，不需要 Docker，也不要求 Xray 正在运行；stream 已在监听 443 时只 `reload`。
+
+- 失败时只还原这一次改动的文件并重载 Nginx，已部署的面板与代理不受影响。
+- 改动的站点同样记入备份清单，`--rollback` 时一并恢复。
+- 需要已部署：找不到 stream 分流配置、或该配置由旧版脚本生成时，脚本会拒绝执行并提示重跑完整部署。
 
 ## 不用脚本，手动初始化
 
@@ -156,6 +176,8 @@ Port 必须是 443 而不是 1443，因为客户端经 Nginx stream 进入。
 
 `setup-panel.sh`：`SERVER_ADDR`，写入 Host 的服务器公网 IPv4，默认自动探测。
 
+环境变量只在完整部署时生效，`--migrate` 不使用。
+
 面板与 node 应使用同一发布日期的配套版本。
 
 ## 回滚
@@ -164,13 +186,13 @@ Port 必须是 443 而不是 1443，因为客户端经 Nginx stream 进入。
 bash install.sh --rollback
 ```
 
-回滚会停止并移除两个容器、恢复 Nginx 原始配置并重启、删除本次生成的数据库、凭据与 node 证书。面板中创建的所有者账号和用户随数据库一起删除。
+回滚会停止并移除两个容器、恢复 Nginx 原始配置并重启、删除本次生成的数据库、凭据与 node 证书。面板中创建的所有者账号和用户随数据库一起删除。`--migrate` 改动过的站点同样在备份清单里，回滚时一并恢复。
 
 回滚依赖 `/root/pasarguard-reality/` 下的备份清单，请勿手动删除该目录；要卸载请执行 `--rollback`。
 
 ## 文件说明
 
-- `install.sh`：一键部署脚本，不创建账号
+- `install.sh`：一键部署脚本，不创建账号；`--migrate` 只迁移 / 修正 Nginx 站点
 - `setup-panel.sh`：创建所有者账号并自动登记 node、Host、分组
 - `owner-key.sh`：生成创建所有者用的一次性临时密钥（手动初始化时使用）
 - `docker-compose.yml`：面板与 node 的服务定义（脚本会按环境变量重写，含 node API Key，权限 600）

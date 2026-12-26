@@ -50,6 +50,10 @@ MIGRATED_INFO=()
 MIGRATED_LISTEN_COUNT=0
 QUIC_LISTEN_COUNT=0
 NGINX_CONF_CHANGED=0
+RUN_MODE="install"
+UNDO_DIR=""
+UNDO_SLOTS=()
+NGINX_APPLIED=0
 
 log()  { printf '[*] %s\n' "$*"; }
 ok()   { printf '[OK] %s\n' "$*"; }
@@ -69,18 +73,30 @@ cleanup_tmp() {
 }
 on_err() {
   local rc=$?
-  printf '\n[ERROR] 第 %s 行命令失败（退出码 %s），阶段：%s\n' "$1" "$rc" "$CURRENT_STAGE" >&2
-  printf '[ERROR] 如需恢复到安装前状态：bash %s --rollback\n' "$SCRIPT_PATH" >&2
+  printf '\n[ERROR] %s（第 %s 行）有命令失败，退出码 %s，阶段：%s\n' "${FUNCNAME[1]:-main}" "${BASH_LINENO[0]:-?}" "$rc" "$CURRENT_STAGE" >&2
+  if [ "$RUN_MODE" = "migrate" ]; then
+    if undo_site_migration; then
+      printf '[ERROR] 已还原本次迁移前的 Nginx 配置，修正上述问题后可重新执行：bash %s --migrate\n' "$SCRIPT_PATH" >&2
+    else
+      printf '[ERROR] 修正上述问题后可重新执行：bash %s --migrate\n' "$SCRIPT_PATH" >&2
+    fi
+  else
+    printf '[ERROR] 如需恢复到安装前状态：bash %s --rollback\n' "$SCRIPT_PATH" >&2
+  fi
 }
-trap 'on_err $LINENO' ERR
+trap 'on_err' ERR
 trap cleanup_tmp EXIT
 
 usage() {
   cat <<EOF
 用法:
-  bash $(basename "$SCRIPT_PATH")             安装 / 幂等重跑
-  bash $(basename "$SCRIPT_PATH") --rollback  回滚到首次运行前的状态
-  bash $(basename "$SCRIPT_PATH") --help      显示本帮助
+  bash $(basename "$SCRIPT_PATH")               安装 / 幂等重跑
+  bash $(basename "$SCRIPT_PATH") --migrate     只迁移 / 修正 Nginx 站点（需已部署，不改动 Xray）
+  bash $(basename "$SCRIPT_PATH") --rollback    回滚到首次运行前的状态
+  bash $(basename "$SCRIPT_PATH") --help        显示本帮助
+
+--migrate 用于部署之后：面板新建了 HTTPS 站点、重新保存站点设置把 listen 443 或按端口判断 HTTPS 的写法写回、
+或 nginx.conf 丢了 stream include 时执行。只补回 stream include、迁移站点并校验生效；失败时只还原本次改动。
 
 可选环境变量:
   REALITY_SNI      伪装域名（默认 ${DEFAULT_SNI}）
@@ -216,6 +232,49 @@ do_rollback() {
   log "备份清单保留在 ${MANIFEST}，可再次运行安装脚本重新部署"
 }
 
+snapshot_for_undo() {
+  local path="$1" real entry snap
+  [ "$RUN_MODE" = "migrate" ] || return 0
+  real="$(readlink -f "$path")"
+  if [ "${#UNDO_SLOTS[@]}" -gt 0 ]; then
+    for entry in "${UNDO_SLOTS[@]}"; do
+      [ "${entry%%$'\t'*}" != "$real" ] || return 0
+    done
+  fi
+  snap="$(mktemp "${UNDO_DIR}/XXXXXX")"
+  cat "$path" > "$snap"
+  UNDO_SLOTS+=("${real}"$'\t'"${snap}")
+}
+
+undo_site_migration() {
+  local i=0 entry
+  [ "${#UNDO_SLOTS[@]}" -gt 0 ] || return 1
+  while [ "$i" -lt "${#UNDO_SLOTS[@]}" ]; do
+    entry="${UNDO_SLOTS[$i]}"
+    i=$((i + 1))
+    cat "${entry#*$'\t'}" > "${entry%%$'\t'*}" || true
+    log "已还原 ${entry%%$'\t'*}"
+  done
+  UNDO_SLOTS=()
+  if [ "$NGINX_APPLIED" = 1 ]; then
+    NGINX_APPLIED=0
+    if "$NGINX_BIN" -t >/dev/null 2>&1; then
+      nginx_reload || warn "还原配置后 Nginx 重载失败，请手工重载"
+    else
+      warn "还原配置后 nginx -t 未通过，请手工检查"
+    fi
+  fi
+  return 0
+}
+
+rollback_nginx_changes() {
+  if [ "$RUN_MODE" = "migrate" ]; then
+    undo_site_migration || true
+  else
+    do_rollback || true
+  fi
+}
+
 detect_nginx() {
   NGINX_BIN="$(command -v nginx 2>/dev/null || true)"
   if [ -z "$NGINX_BIN" ]; then
@@ -296,6 +355,28 @@ check_port_owner() {
   fi
 }
 
+preflight_nginx() {
+  local c
+  for c in python3 ss awk sed grep; do
+    command -v "$c" >/dev/null 2>&1 || die "缺少必需命令：${c}"
+  done
+
+  "$NGINX_BIN" -t >/dev/null 2>&1 || { "$NGINX_BIN" -t || true; die "当前 Nginx 配置未通过 nginx -t，请先修复后再运行"; }
+  ok "当前 Nginx 配置检查通过（${NGINX_CONF}）"
+
+  check_port_owner "$LISTEN_PORT" "nginx"
+  check_port_owner "$FALLBACK_PORT" "nginx"
+  check_port_owner "$RELAY_PORT" "nginx"
+}
+
+report_realip() {
+  if [ "$NGINX_REALIP" = 1 ]; then
+    ok "Nginx 带 http_realip_module，HTTPS 站点日志可记录访客真实 IP"
+  else
+    warn "Nginx 未编译 http_realip_module：HTTPS 站点的 \$remote_addr 将是 127.0.0.1，可用 \$proxy_protocol_addr 获取访客真实 IP"
+  fi
+}
+
 preflight() {
   CURRENT_STAGE="预检"
   [ "$(id -u)" -eq 0 ] || die "请以 root 身份运行"
@@ -305,12 +386,7 @@ preflight() {
   done
   [[ "$XRAY_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "XRAY_VERSION 格式不合法（应形如 v26.12.22）：${XRAY_VERSION}"
 
-  "$NGINX_BIN" -t >/dev/null 2>&1 || { "$NGINX_BIN" -t || true; die "当前 Nginx 配置未通过 nginx -t，请先修复后再运行"; }
-  ok "当前 Nginx 配置检查通过（${NGINX_CONF}）"
-
-  check_port_owner "$LISTEN_PORT" "nginx"
-  check_port_owner "$FALLBACK_PORT" "nginx"
-  check_port_owner "$RELAY_PORT" "nginx"
+  preflight_nginx
   check_port_owner "$XRAY_PORT" "xray"
   ok "端口占用检查通过（${LISTEN_PORT}/${FALLBACK_PORT}/${RELAY_PORT} 仅允许 nginx，${XRAY_PORT} 仅允许 xray）"
 
@@ -318,11 +394,7 @@ preflight() {
   real_sni="$(printf '%s' "${REALITY_SNI:-$DEFAULT_SNI}" | tr -d '[:space:]')"
   [[ "$real_sni" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] && [[ "$real_sni" == *.* ]] \
     || die "REALITY_SNI 格式不合法：${real_sni:-<empty>}"
-  if [ "$NGINX_REALIP" = 1 ]; then
-    ok "Nginx 带 http_realip_module，HTTPS 站点日志可记录访客真实 IP"
-  else
-    warn "Nginx 未编译 http_realip_module：HTTPS 站点的 \$remote_addr 将是 127.0.0.1，可用 \$proxy_protocol_addr 获取访客真实 IP"
-  fi
+  report_realip
 
   if ! [[ "$CLASH_MIXED_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$CLASH_MIXED_PORT" -gt 65535 ]; then
     die "CLASH_MIXED_PORT 不合法（应为 1-65535 的整数）：${CLASH_MIXED_PORT}"
@@ -941,6 +1013,7 @@ PY
   while IFS=$'\t' read -r tag path staged moved touched; do
     [ "$tag" = "MIGRATE" ] || continue
     backup_path "$path"
+    snapshot_for_undo "$path"
     cat "$staged" > "$path"
     MIGRATED_FILES+=("$path")
     MIGRATED_LISTEN_COUNT=$((MIGRATED_LISTEN_COUNT + moved))
@@ -973,6 +1046,7 @@ ensure_nginx_stream_include() {
     return 0
   fi
   backup_path "$NGINX_CONF"
+  snapshot_for_undo "$NGINX_CONF"
   local res
   if ! res="$(python3 - "$NGINX_CONF" "$STREAM_DIR" <<'PY'
 import sys
@@ -1113,7 +1187,7 @@ PY
   ok "已将 stream include 写入 ${NGINX_CONF}（${res:-done}）"
 }
 
-check_nginx_listeners() {
+stream_router_live() {
   local lines addrs addr
   lines="$(port_lines "$LISTEN_PORT")"
   [ -n "$lines" ] || return 1
@@ -1125,19 +1199,23 @@ check_nginx_listeners() {
       *) return 1 ;;
     esac
   done <<< "$addrs"
+  lines="$(port_lines "$RELAY_PORT")"
+  [ -n "$lines" ] && printf '%s\n' "$lines" | grep -q '"nginx"'
+}
+
+check_nginx_listeners() {
+  local lines addrs
+  stream_router_live || return 1
+  if [ "$MIGRATED_LISTEN_COUNT" -gt 0 ]; then
+    lines="$(port_lines "$FALLBACK_PORT")"
+    [ -n "$lines" ] && printf '%s\n' "$lines" | grep -q '"nginx"' || return 1
+  fi
+  [ "$RUN_MODE" = "migrate" ] && return 0
 
   lines="$(port_lines "$XRAY_PORT")"
   addrs="$(printf '%s\n' "$lines" | awk '{print $4}' | sort -u)"
   [ "$addrs" = "${XRAY_LISTEN_ADDR}:${XRAY_PORT}" ] || return 1
   printf '%s\n' "$lines" | grep -q '"xray"' || return 1
-
-  lines="$(port_lines "$RELAY_PORT")"
-  [ -n "$lines" ] && printf '%s\n' "$lines" | grep -q '"nginx"' || return 1
-
-  if [ "$MIGRATED_LISTEN_COUNT" -gt 0 ]; then
-    lines="$(port_lines "$FALLBACK_PORT")"
-    [ -n "$lines" ] && printf '%s\n' "$lines" | grep -q '"nginx"' || return 1
-  fi
   return 0
 }
 
@@ -1146,34 +1224,39 @@ apply_nginx_changes() {
   local out
   if ! out="$("$NGINX_BIN" -t 2>&1)"; then
     printf '%s\n' "$out" >&2
-    warn "nginx -t 未通过，自动回滚本次部署 ..."
-    do_rollback || true
+    warn "nginx -t 未通过，自动回滚 ..."
+    rollback_nginx_changes
     die "Nginx 配置校验失败，已自动回滚"
   fi
   ok "nginx -t 通过"
-  if [ "$MIGRATED_LISTEN_COUNT" -gt 0 ]; then
-    log "已迁移既有 443 站点：Nginx 需重启以把 443 交给 stream（reload 无法换绑已占用的 443），预计中断 <1 秒 ..."
-    if ! nginx_restart; then
-      warn "Nginx 重启失败，自动回滚本次部署 ..."
-      do_rollback || true
-      die "Nginx 重启失败，已自动回滚"
-    fi
-  else
-    if ! nginx_reload; then
-      warn "Nginx reload 失败，自动回滚本次部署 ..."
-      do_rollback || true
-      die "Nginx reload 失败，已自动回滚"
-    fi
+  local handover=0
+  if [ "$MIGRATED_LISTEN_COUNT" -gt 0 ] && ! stream_router_live; then
+    handover=1
+  fi
+  NGINX_APPLIED=1
+  if ! nginx_reload; then
+    warn "Nginx reload 失败，自动回滚 ..."
+    rollback_nginx_changes
+    die "Nginx reload 失败，已自动回滚"
   fi
   sleep 1
+  if ! check_nginx_listeners && [ "$handover" = 1 ]; then
+    log "reload 后 stream 仍未接管 ${LISTEN_PORT}（原由站点占用），重启 Nginx 完成交接，预计中断 <1 秒 ..."
+    if ! nginx_restart; then
+      warn "Nginx 重启失败，自动回滚 ..."
+      rollback_nginx_changes
+      die "Nginx 重启失败，已自动回滚"
+    fi
+    sleep 1
+  fi
   if ! check_nginx_listeners; then
     warn "监听校验失败，当前相关监听："
-    ss -lntp 2>/dev/null | awk -v p1=":${LISTEN_PORT}" -v p2=":${FALLBACK_PORT}" -v p3=":${RELAY_PORT}" -v p4=":${XRAY_PORT}" 'index($4,p1)||index($4,p2)||index($4,p3)||index($4,p4)' >&2 || true
-    warn "自动回滚本次部署 ..."
-    do_rollback || true
+    ss -lntp 2>/dev/null | awk -v p1=":${LISTEN_PORT}" -v p2=":${FALLBACK_PORT}" -v p3=":${RELAY_PORT}" 'index($4,p1)||index($4,p2)||index($4,p3)' >&2 || true
+    warn "自动回滚 ..."
+    rollback_nginx_changes
     die "Nginx stream ${LISTEN_PORT} 未按预期生效（是否还有站点占用 443？），已自动回滚"
   fi
-  ok "Nginx 已生效：${LISTEN_PORT} 由 stream 监听，Xray 仅回环 ${XRAY_PORT}"
+  ok "Nginx 已生效：${LISTEN_PORT} 由 stream 监听"
 }
 
 ensure_firewall_443() {
@@ -1302,15 +1385,14 @@ PY
   ok "Clash 配置已生成：${CLASH_YAML}（${tpl_label}）"
 }
 
-run_self_test() {
-  CURRENT_STAGE="部署后自检"
+nginx_self_test() {
   local all_ok=1
+  local lines stale legacy
   echo
   log "开始自检 ..."
 
   if "$NGINX_BIN" -t >/dev/null 2>&1; then ok "nginx -t 通过"; else warn "nginx -t 失败"; all_ok=0; fi
 
-  local lines addrs stale
   lines="$(port_lines "$LISTEN_PORT")"
   if [ -n "$lines" ] && printf '%s\n' "$lines" | grep -q '"nginx"'; then
     ok "stream ${LISTEN_PORT} 监听正常（nginx）：$(printf '%s\n' "$lines" | awk '{print $4}' | sort -u | tr '\n' ' ')"
@@ -1323,14 +1405,6 @@ run_self_test() {
     ok "Xray 中继 ${RELAY_PORT} 监听正常（nginx，PROXY protocol）"
   else
     warn "Xray 中继 ${RELAY_PORT} 未由 nginx 监听"; all_ok=0
-  fi
-
-  lines="$(port_lines "$XRAY_PORT")"
-  addrs="$(printf '%s\n' "$lines" | awk '{print $4}' | sort -u | tr '\n' ' ')"
-  if [ "$(printf '%s\n' "$lines" | awk '{print $4}' | sort -u)" = "${XRAY_LISTEN_ADDR}:${XRAY_PORT}" ] && printf '%s\n' "$lines" | grep -q '"xray"'; then
-    ok "Xray 本地端口监听正常且仅绑定回环：${addrs}"
-  else
-    warn "Xray 监听异常：${addrs:-无}"; all_ok=0
   fi
 
   lines="$(port_lines "$FALLBACK_PORT")"
@@ -1385,6 +1459,22 @@ PY
     else
       warn "${LISTEN_PORT}/udp 未由 nginx 监听，站点 HTTP/3 不可用（TCP 访问不受影响）"; all_ok=0
     fi
+  fi
+
+  [ "$all_ok" = 1 ]
+}
+
+run_self_test() {
+  CURRENT_STAGE="部署后自检"
+  local all_ok=1 lines addrs
+  nginx_self_test || all_ok=0
+
+  lines="$(port_lines "$XRAY_PORT")"
+  addrs="$(printf '%s\n' "$lines" | awk '{print $4}' | sort -u | tr '\n' ' ')"
+  if [ "$(printf '%s\n' "$lines" | awk '{print $4}' | sort -u)" = "${XRAY_LISTEN_ADDR}:${XRAY_PORT}" ] && printf '%s\n' "$lines" | grep -q '"xray"'; then
+    ok "Xray 本地端口监听正常且仅绑定回环：${addrs}"
+  else
+    warn "Xray 监听异常：${addrs:-无}"; all_ok=0
   fi
 
   if command -v openssl >/dev/null 2>&1; then
@@ -1519,21 +1609,88 @@ print_summary() {
   echo "=================================================="
 }
 
+print_migrate_summary() {
+  local test_status="$1" i changed=0
+  echo
+  echo "==================== 站点迁移完成 ===================="
+  echo "Nginx stream : 0.0.0.0:${LISTEN_PORT}  (SNI 分流；其他/无 SNI -> 127.0.0.1:${FALLBACK_PORT}；站点经 PROXY protocol 保留访客真实 IP)"
+  if [ "$QUIC_LISTEN_COUNT" -gt 0 ]; then
+    echo "HTTP/3       : ${LISTEN_PORT}/udp 由站点 Nginx 直接监听（${QUIC_LISTEN_COUNT} 条监听，不经过 stream 分流）"
+  fi
+  echo
+  echo "改动/生成的文件："
+  if [ "$NGINX_CONF_CHANGED" = 1 ]; then
+    echo "  - ${NGINX_CONF} (stream 块内加入 include)"
+    changed=1
+  fi
+  for i in $(seq 0 $(( ${#MIGRATED_FILES[@]} - 1 ))); do
+    echo "  - ${MIGRATED_FILES[$i]} (${MIGRATED_INFO[$i]})"
+    changed=1
+  done
+  if [ "$changed" = 0 ]; then
+    echo "  （无：站点已是迁移后的状态）"
+  fi
+  echo
+  echo "原始备份     : ${BACKUP_FILES}"
+  echo "备份清单     : ${MANIFEST}（本次改动的站点已记入，--rollback 时一并恢复）"
+  echo "自检结果     : ${test_status}"
+  echo "======================================================"
+}
+
+run_migrate() {
+  CURRENT_STAGE="迁移 Nginx 站点"
+  local test_status="通过"
+  log "开始迁移 Nginx 站点：只处理 stream include 与 ${LISTEN_PORT} 站点，不涉及代理服务"
+  UNDO_DIR="$(mktemp -d)"
+  TMP_DIRS+=("$UNDO_DIR")
+  mkdir -p "$STATE_DIR" "$BACKUP_DIR" "$BACKUP_FILES"
+  chmod 700 "$STATE_DIR"
+  touch "$MANIFEST"
+  detect_nginx
+  check_nginx_stream
+  preflight_nginx
+  report_realip
+  if [ ! -f "$STREAM_CONF" ]; then
+    die "未找到 stream 分流配置 ${STREAM_CONF}：请先执行 bash ${SCRIPT_PATH} 完成部署"
+  fi
+  if ! grep -q "listen 127.0.0.1:${RELAY_PORT} proxy_protocol;" "$STREAM_CONF"; then
+    die "${STREAM_CONF} 不是当前脚本版本生成的格式：请重新执行 bash ${SCRIPT_PATH}（完整流程会重写该配置并迁移站点）"
+  fi
+  ensure_nginx_stream_include
+  migrate_nginx_https_sites
+  apply_nginx_changes
+  nginx_self_test || test_status="存在失败项"
+  if [ "$test_status" = "通过" ]; then ok "全部自检通过"; else warn "自检存在失败项"; fi
+  print_migrate_summary "$test_status"
+  if [ "$test_status" != "通过" ]; then
+    exit 2
+  fi
+}
+
 main() {
   local mode="install"
   case "${1:-}" in
     "") ;;
+    --migrate) mode="migrate" ;;
     --rollback) mode="rollback" ;;
     --help|-h) usage; exit 0 ;;
     *) usage >&2; die "未知参数：$1" ;;
   esac
   [ "$#" -le 1 ] || die "参数过多（使用 --help 查看用法）"
+  RUN_MODE="$mode"
 
   if [ "$mode" = "rollback" ]; then
     [ "$(id -u)" -eq 0 ] || die "请以 root 身份运行"
     detect_nginx
     do_rollback
     exit 0
+  fi
+
+  [ "$(id -u)" -eq 0 ] || die "请以 root 身份运行"
+
+  if [ "$mode" = "migrate" ]; then
+    run_migrate
+    exit
   fi
 
   log "部署开始：Nginx Stream SNI 分流 + Xray VLESS+Reality+Vision（Xray ${XRAY_VERSION}）"

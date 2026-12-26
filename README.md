@@ -18,6 +18,7 @@
 - 站点内依赖监听端口的写法随迁移同步修正（面板“强制 HTTPS”生成的按端口判断、`X-Forwarded-Port`、Nginx 自动跳转带端口），站点行为与迁移前一致。
 - 安装官方 Xray-core（GitHub Release，SHA2-256 校验），systemd 管理，专用无登录用户 `xray` 运行。
 - 幂等重跑；`--rollback` 一键回滚；部署后自动自检；失败自动回滚。
+- `--migrate`：只迁移 / 修正 Nginx 站点（面板新建 HTTPS 站点或改回站点配置后使用），不重跑部署，失败时只还原本次改动。
 - 内置 Clash 配置模板：端口、地址、凭据均为占位符，不写死；按 GeoIP / GeoSite 分流（大陆直连、国外走代理），渲染输出 `/root/clash-reality.yaml`。
 
 ## 目录
@@ -51,6 +52,7 @@ Clash 配置模板已内嵌在 `install-xray.sh` 中，无需单独文件。
 scp install-xray.sh root@<SERVER_IP>:/root/
 
 bash /root/install-xray.sh              # 安装 / 幂等重跑
+bash /root/install-xray.sh --migrate    # 部署之后：只迁移 / 修正 Nginx 站点
 bash /root/install-xray.sh --rollback   # 回滚
 bash /root/install-xray.sh --help       # 帮助
 ```
@@ -226,14 +228,33 @@ Nginx stream (ssl_preread，仅读取 SNI，不解密；proxy_protocol on)
 4. **写入 Xray 配置与服务**：`/usr/local/etc/xray/config.json`（VLESS + Reality + Vision，监听 `127.0.0.1:1443`，`dest/serverNames` 为伪装域名）；`xray run -test` 校验后创建 systemd 服务并启动。
 5. **写入 Nginx stream 配置**：`<nginx_conf_dir>/stream.d/reality-sni.conf`（`map $ssl_preread_server_name` + upstream + `ssl_preread on` + `proxy_protocol on`，以及去除 PROXY 头的 Xray 中继 `127.0.0.1:8444`）；在主配置已有的顶层 `stream {}` 块内加入 include（无顶层 stream 块时在文件末尾新建）。
 6. **迁移 443 站点**：通过 `nginx -T` 获取生效配置，将非 stream 上下文中 `listen ...443` 改写为 `127.0.0.1:8443 ... proxy_protocol`（保留 `ssl/http2/default_server` 等参数；带 `quic` 参数的 HTTP/3 监听是 UDP，保持不变），并在该 `server` 块加入 realip 指令（Nginx 带 `http_realip_module` 时）与 `port_in_redirect off;`，同时把块内按端口 443 判断 HTTPS 的条件和 `X-Forwarded-Port $server_port` 改为不依赖监听端口的写法；重跑时已迁移的站点会自动补齐。原文件备份到 `/root/xray-reality/backup/files/`，清单写入 `manifest.tsv`。
-7. **应用 Nginx**：`nginx -t` 通过后：
-   - 无站点从 443 迁移：`reload`；
-   - 有站点从 443 迁移：`restart`（reload 无法把被 http 占用的 443 socket 换绑给 stream，会报 `Address already in use`）。
-   - 应用后校验监听；失败自动回滚。
+7. **应用 Nginx**：`nginx -t` 通过后 `reload`（正在处理的请求不中断），再校验监听：
+   - 首次部署时 443 要从站点交给 stream，个别环境下 reload 完不成交接（stream 仍未接管 443），脚本会改为 `restart`（预计中断 <1 秒）；
+   - 校验仍不通过则自动回滚。
 8. **防火墙**：UFW 启用且未放行 `443/tcp` 时添加规则；不开放 `1443`/`8443`/`8444`。
 9. **渲染 Clash 配置**：读取内置模板（可用 `CLASH_TEMPLATE` 指定外部模板）并替换占位符，写入 `/root/clash-reality.yaml`（600）。
 10. **自检**：`nginx -t`、监听与绑定地址（含中继 `8444`；站点有 HTTP/3 监听时还包括 `443/udp`）、`8443` 监听是否都带 `proxy_protocol`、是否仍有站点按端口 443 判断 HTTPS（会导致循环重定向）、SNI TLS 探测、临时 Xray 客户端经 `127.0.0.1:443` 端到端访问外网。
 11. **回滚**：按清单逆序恢复原文件、删除本次新建文件、停止并移除 xray 服务与用户、重启 Nginx 恢复原配置。
+
+## 仅迁移站点：`--migrate`
+
+部署之后，Nginx 这一侧的配置可能被面板改回去：新建了 HTTPS 站点（面板写入 `listen 443`）、重新保存站点设置（写回 `listen 443` 或按端口判断 HTTPS 的 `if ($server_port != 443)`）、或 `nginx.conf` 被覆盖丢了 stream include。这时不必重跑完整部署：
+
+```bash
+bash /root/install-xray.sh --migrate
+```
+
+只处理 Nginx，不安装、不重启 Xray，也不要求 Xray 正在运行：
+
+1. 预检：Nginx stream 模块、当前 `nginx -t`、端口占用（443/8443/8444 仅允许 nginx）；
+2. 补回 `nginx.conf` 里的 stream include（已存在则跳过）；
+3. 迁移 / 修正站点，与安装时的规则相同，已迁移的站点只补齐缺失的指令；
+4. `nginx -t` → 生效（stream 已在监听 443 时只 `reload`）→ 自检。
+
+- 失败时只还原这一次改动的文件并重载 Nginx，已部署的代理不受影响。
+- 改动的站点同样记入备份清单，之后 `--rollback` 会一并恢复。
+- 需要已部署：找不到 stream 分流配置、或该配置由旧版脚本生成时，脚本会拒绝执行并提示重跑完整部署。
+- 请用与部署时相同的脚本执行（`install-xray.sh` 或 `pasarguard/install.sh`），两者对 Nginx 的处理相同。
 
 ## 默认路径
 
@@ -312,9 +333,9 @@ cat /root/clash-reality.yaml
 
 ## 注意事项与排错
 
-- **面板环境**：若面板更新/保存设置覆盖了 `nginx.conf`，重跑脚本可补回 include。不要另行添加 443 的 TCP 代理。
+- **面板环境**：若面板更新/保存设置覆盖了 `nginx.conf`，执行 `bash /root/install-xray.sh --migrate` 可补回 include。不要另行添加 443 的 TCP 代理。
 - **新建 HTTPS 站点**：面板会给新站点写回 `listen 443`，与 stream 冲突（面板通常显示保存成功，但 Nginx 实际重载失败，新站点的 HTTPS 打不开）。在站点开启 SSL 之后二选一：
-  1. 重跑 `bash /root/install-xray.sh`（幂等，自动迁移并重启 Nginx）；
+  1. 执行 `bash /root/install-xray.sh --migrate`（只迁移站点并 reload Nginx，正在处理的请求不中断）；
   2. 在面板的站点配置文件里手动修改后保存：
 
      ```nginx
@@ -331,7 +352,7 @@ cat /root/clash-reality.yaml
 - **找不到模板**：仅在设置了 `CLASH_TEMPLATE` 时才会读取外部模板，请确认路径存在可读；默认使用内置模板无需额外文件。模板存在未知 `{{...}}` 占位符时脚本会报错并列出。
 - **`REALITY authentication failed`**：确认 `support-x25519mlkem768: true`、客户端内核较新；核对 `public-key`、`short-id`、`servername` 与 `/root/xray-reality/credentials.env` 一致；确认服务器时间同步（`timedatectl`）。
 - **站点访客 IP**：stream 通过 PROXY protocol 把访客地址传给 `127.0.0.1:8443` 的站点，迁移时已在站点 `server` 块加入 realip 指令，访问日志与按 IP 的访问限制看到的都是访客真实 IP。Nginx 未编译 `http_realip_module` 时脚本会给出提示：站点照常工作，但 `$remote_addr` 为 `127.0.0.1`，可在日志格式中改用 `$proxy_protocol_addr`。
-- **HTTPS 打不开，浏览器提示 `ERR_TOO_MANY_REDIRECTS`**：站点里仍有按端口 443 判断 HTTPS 的写法（面板“强制 HTTPS”生成的 `if ($server_port != 443)`），监听迁到 `8443` 后每个 HTTPS 请求都会被再次重定向。面板重新保存站点设置、或重新开关“强制 HTTPS”时会把这种写法写回配置；重跑脚本即可修正，脚本自检也会列出这类站点：
+- **HTTPS 打不开，浏览器提示 `ERR_TOO_MANY_REDIRECTS`**：站点里仍有按端口 443 判断 HTTPS 的写法（面板“强制 HTTPS”生成的 `if ($server_port != 443)`），监听迁到 `8443` 后每个 HTTPS 请求都会被再次重定向。面板重新保存站点设置、或重新开关“强制 HTTPS”时会把这种写法写回配置；执行 `bash /root/install-xray.sh --migrate` 即可修正，脚本自检也会列出这类站点：
   ```bash
   grep -rn 'server_port.*443' /www/server/panel/vhost/nginx 2>/dev/null
   ```
@@ -340,9 +361,9 @@ cat /root/clash-reality.yaml
   ```bash
   grep -rn 'listen.*443' /www/server/panel/vhost/nginx /www/server/nginx/conf /etc/nginx 2>/dev/null | grep -v quic
   ```
-  重跑脚本会自动迁移。
+  执行 `bash /root/install-xray.sh --migrate` 会自动迁移。
 - **日志**：`journalctl -u xray -n 50 --no-pager`；Nginx 日志路径见 Nginx 配置（通常为 `/var/log/nginx/error.log` 或面板日志目录）。
-- **回滚**：`bash /root/install-xray.sh --rollback`；备份保留在 `/root/xray-reality/backup/`，可重复安装/回滚。
+- **回滚**：`bash /root/install-xray.sh --rollback`；备份保留在 `/root/xray-reality/backup/`，可重复安装/回滚。`--migrate` 改动过的站点同样在备份清单里，回滚时一并恢复。
 
 ## 安全说明
 
